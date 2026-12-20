@@ -485,6 +485,53 @@ var HTML_HEADERS = {
   "Accept-Language": "es-MX,es;q=0.9",
   "Connection": "keep-alive"
 };
+function resolveVast(embedUrl) {
+  return __async(this, null, function* () {
+    try {
+      console.log(`[Latgw] Resolviendo: ${embedUrl}`);
+      const xml = yield fetch(embedUrl, {
+        headers: { "User-Agent": UA5 }
+      }).then((r) => r.text());
+      const mediaFiles = [...xml.matchAll(/<MediaFile[^>]*>/g)].map((tag) => {
+        const open = tag[0];
+        const typeM = open.match(/type="([^"]*)"/);
+        const heightM = open.match(/height="(\d+)"/);
+        return {
+          type: typeM ? typeM[1] : "",
+          height: heightM ? parseInt(heightM[1]) : 0
+        };
+      });
+      const urls = [...xml.matchAll(/<MediaFile[^>]*>[\s\S]*?(?:<!\[CDATA\[)?\s*(https?:\/\/[^<\s\]]+?)(?:\]\]>)?\s*<\/MediaFile>/g)].map((m) => m[1]);
+      if (urls.length === 0) {
+        console.log("[Latgw] Sin MediaFile en el VAST");
+        return null;
+      }
+      let bestIdx = 0;
+      for (let i = 0; i < urls.length; i++) {
+        const u = urls[i];
+        const isHls = u.includes(".m3u8");
+        const bestU = urls[bestIdx];
+        if (isHls && !bestU.includes(".m3u8")) {
+          bestIdx = i;
+        } else if (isHls === bestU.includes(".m3u8") && mediaFiles[i] && mediaFiles[bestIdx] && mediaFiles[i].height > mediaFiles[bestIdx].height) {
+          bestIdx = i;
+        }
+      }
+      const url = urls[bestIdx];
+      const mf = mediaFiles[bestIdx] || {};
+      const quality = url.includes(".m3u8") ? (mf.height ? mf.height + "p" : "HLS") : (mf.height ? mf.height + "p" : "Unknown");
+      console.log(`[Latgw] URL encontrada: ${url.substring(0, 80)}...`);
+      return {
+        url,
+        quality,
+        headers: { "User-Agent": UA5, "Referer": "https://xupalace.org/" }
+      };
+    } catch (err) {
+      console.log(`[Latgw] Error: ${err.message}`);
+      return null;
+    }
+  });
+}
 var RESOLVER_MAP = {
   "hglink.to": { fn: resolve, name: "StreamWish" },
   "vibuxer.com": { fn: resolve, name: "StreamWish" },
@@ -493,7 +540,8 @@ var RESOLVER_MAP = {
   "vidhidepro.com": { fn: resolve3, name: "VidHide" },
   "vidhide.com": { fn: resolve3, name: "VidHide" },
   "dintezuvio.com": { fn: resolve3, name: "VidHide" },
-  "filelions.to": { fn: resolve3, name: "VidHide" }
+  "filelions.to": { fn: resolve3, name: "VidHide" },
+  "latgw.fun": { fn: resolveVast, name: "LatGW" }
 };
 function getImdbId(tmdbId, mediaType) {
   return __async(this, null, function* () {

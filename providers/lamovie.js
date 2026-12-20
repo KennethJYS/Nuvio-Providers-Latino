@@ -426,44 +426,89 @@ function resolve4(embedUrl) {
   return __async(this, null, function* () {
     try {
       console.log(`[Vimeos] Resolviendo: ${embedUrl}`);
-      const resp = yield fetch(embedUrl, {
-        headers: {
-          "User-Agent": UA5,
-          "Referer": "https://vimeos.net/",
-          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-        },
-        redirect: "follow"
-      });
+      const baseHeaders = {
+        "User-Agent": UA5,
+        "Referer": "https://vimeos.net/",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+      };
+      const cookies = {};
+      const grabCookies = (r) => {
+        try {
+          let list = [];
+          if (r.headers.getSetCookie)
+            list = r.headers.getSetCookie();
+          else {
+            const sc = r.headers.get("set-cookie");
+            if (sc)
+              list = [sc];
+          }
+          for (const c of list) {
+            const [kv] = c.split(";");
+            const i2 = kv.indexOf("=");
+            if (i2 > 0)
+              cookies[kv.slice(0, i2)] = kv.slice(i2 + 1);
+          }
+        } catch (e) {
+        }
+      };
+      let resp = yield fetch(embedUrl, { headers: baseHeaders, redirect: "follow" });
       if (!resp.ok)
         throw new Error(`HTTP ${resp.status}`);
-      const data = yield resp.text();
-      const packMatch = data.match(
-        /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]+?\}\('([\s\S]+?)',(\d+),(\d+),'([\s\S]+?)'\.split\('\|'\)/
-      );
-      if (packMatch) {
-        const payload = packMatch[1];
-        const radix = parseInt(packMatch[2]);
-        const symtab = packMatch[4].split("|");
-        const chars = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-        const unbase = (str) => {
-          let result = 0;
-          for (let i = 0; i < str.length; i++) {
-            result = result * radix + chars.indexOf(str[i]);
-          }
-          return result;
+      grabCookies(resp);
+      let data = yield resp.text();
+      const fields = {};
+      for (const m of data.matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)"/g))
+        fields[m[1]] = m[2];
+      if (fields.pg_challenge) {
+        const cookieStr = Object.keys(cookies).map((k) => `${k}=${cookies[k]}`).join("; ");
+        const postHeaders = {
+          "User-Agent": UA5,
+          "Referer": embedUrl,
+          "Origin": "https://vimeos.net",
+          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Content-Type": "application/x-www-form-urlencoded"
         };
-        const unpacked = payload.replace(/\b(\w+)\b/g, (match) => {
-          const idx = unbase(match);
-          return symtab[idx] && symtab[idx] !== "" ? symtab[idx] : match;
+        if (cookieStr)
+          postHeaders["Cookie"] = cookieStr;
+        resp = yield fetch(embedUrl, {
+          method: "POST",
+          headers: postHeaders,
+          body: Object.keys(fields).map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(fields[k])}`).join("&"),
+          redirect: "follow"
         });
-        const m3u8Match = unpacked.match(/["']([^"']+\.m3u8[^"']*)['"]/i);
-        if (m3u8Match) {
-          const url = m3u8Match[1];
-          const refererHeaders = { "User-Agent": UA5, "Referer": "https://vimeos.net/" };
-          const quality = inferQuality(url);
-          console.log(`[Vimeos] URL encontrada: ${url.substring(0, 80)}...`);
-          return { url, quality, headers: refererHeaders };
+        grabCookies(resp);
+        data = yield resp.text();
+      }
+      let m3u8Match = data.match(/["']([^"'\s]+\.m3u8[^"'\s]*)["']/i);
+      if (!m3u8Match) {
+        const packMatch = data.match(
+          /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]+?\}\('([\s\S]+?)',(\d+),(\d+),'([\s\S]+?)'\.split\('\|'\)/
+        );
+        if (packMatch) {
+          const payload = packMatch[1];
+          const radix = parseInt(packMatch[2]);
+          const symtab = packMatch[4].split("|");
+          const chars = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+          const unbase = (str) => {
+            let result = 0;
+            for (let i = 0; i < str.length; i++) {
+              result = result * radix + chars.indexOf(str[i]);
+            }
+            return result;
+          };
+          const unpacked = payload.replace(/\b(\w+)\b/g, (match) => {
+            const idx = unbase(match);
+            return symtab[idx] && symtab[idx] !== "" ? symtab[idx] : match;
+          });
+          m3u8Match = unpacked.match(/["']([^"']+\.m3u8[^"']*)['"]/i);
         }
+      }
+      if (m3u8Match) {
+        const url = m3u8Match[1];
+        const refererHeaders = { "User-Agent": UA5, "Referer": "https://vimeos.net/" };
+        const quality = inferQuality(url);
+        console.log(`[Vimeos] URL encontrada: ${url.substring(0, 80)}...`);
+        return { url, quality, headers: refererHeaders };
       }
       console.log("[Vimeos] No se encontr\xF3 URL");
       return null;
@@ -614,7 +659,15 @@ function findBySlug(tmdbInfo, mediaType) {
       (slug) => categories.map((cat) => getIdBySlug(cat, slug))
     );
     try {
-      return yield Promise.any(allCombinations);
+      return yield Promise.any(
+        allCombinations.map((p2) =>
+          p2.then((r) => {
+            if (!r || !r.id)
+              throw new Error("empty");
+            return r;
+          })
+        )
+      );
     } catch (e) {
       return null;
     }
