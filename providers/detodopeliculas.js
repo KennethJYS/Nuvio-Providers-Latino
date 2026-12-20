@@ -317,28 +317,370 @@ function resolve2(embedUrl) {
     }
   });
 }
-var import_crypto_js = __toESM(require("crypto-js"));
+var MiniCrypt = (function () {
+  "use strict";
+
+  function utf8Encode(str) {
+    var out = [];
+    for (var i = 0; i < str.length; i++) {
+      var c = str.charCodeAt(i);
+      if (c < 128) {
+        out.push(c);
+      } else if (c < 2048) {
+        out.push(192 | (c >> 6), 128 | (c & 63));
+      } else if (c >= 55296 && c < 56320 && i + 1 < str.length) {
+        var c2 = str.charCodeAt(i + 1);
+        var cp = 65536 + ((c & 1023) << 10) + (c2 & 1023);
+        out.push(240 | (cp >> 18), 128 | ((cp >> 12) & 63), 128 | ((cp >> 6) & 63), 128 | (cp & 63));
+        i++;
+      } else {
+        out.push(224 | (c >> 12), 128 | ((c >> 6) & 63), 128 | (c & 63));
+      }
+    }
+    return out;
+  }
+
+  function utf8Decode(bytes) {
+    var out = "";
+    var i = 0;
+    while (i < bytes.length) {
+      var b = bytes[i];
+      var cp;
+      if (b < 128) {
+        cp = b;
+        i += 1;
+      } else if ((b & 224) === 192) {
+        cp = ((b & 31) << 6) | (bytes[i + 1] & 63);
+        i += 2;
+      } else if ((b & 240) === 224) {
+        cp = ((b & 15) << 12) | ((bytes[i + 1] & 63) << 6) | (bytes[i + 2] & 63);
+        i += 3;
+      } else {
+        cp = ((b & 7) << 18) | ((bytes[i + 1] & 63) << 12) | ((bytes[i + 2] & 63) << 6) | (bytes[i + 3] & 63);
+        i += 4;
+      }
+      if (cp > 65535) {
+        cp -= 65536;
+        out += String.fromCharCode(55296 + (cp >> 10), 56320 + (cp & 1023));
+      } else {
+        out += String.fromCharCode(cp);
+      }
+    }
+    return out;
+  }
+
+  function hexToBytes(hex) {
+    var out = new Array(hex.length >>> 1);
+    for (var i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+    return out;
+  }
+
+  function bytesToHex(bytes) {
+    var s = "";
+    for (var i = 0; i < bytes.length; i++) {
+      var h = bytes[i].toString(16);
+      if (h.length < 2) h = "0" + h;
+      s += h;
+    }
+    return s;
+  }
+
+  var B64CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  function base64ToBytes(b64) {
+    var clean = String(b64).replace(/[^A-Za-z0-9+/]/g, "");
+    var out = [];
+    var acc = 0, bits = 0;
+    for (var i = 0; i < clean.length; i++) {
+      acc = (acc << 6) | B64CHARS.indexOf(clean[i]);
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        out.push((acc >> bits) & 255);
+      }
+    }
+    return out;
+  }
+
+  // ---------- SHA-256 ----------
+  var K256 = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
+    0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+    0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+    0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+    0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+    0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+    0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ];
+
+  function rotr(x, n) {
+    return (x >>> n) | (x << (32 - n));
+  }
+
+  function sha256Bytes(msgBytes) {
+    if (typeof msgBytes === "string") msgBytes = utf8Encode(msgBytes);
+    var H = [
+      0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+    ];
+    var bitLen = msgBytes.length * 8;
+    var withOne = msgBytes.slice();
+    withOne.push(0x80);
+    while (withOne.length % 64 !== 56) withOne.push(0);
+    for (var i = 7; i >= 0; i--) withOne.push(i < 4 ? (bitLen >>> (i * 8)) & 255 : 0);
+    var w = new Array(64);
+    for (var chunk = 0; chunk < withOne.length; chunk += 64) {
+      var t;
+      for (t = 0; t < 16; t++) {
+        w[t] = ((withOne[chunk + t * 4] << 24) | (withOne[chunk + t * 4 + 1] << 16) |
+                (withOne[chunk + t * 4 + 2] << 8) | withOne[chunk + t * 4 + 3]) | 0;
+      }
+      for (t = 16; t < 64; t++) {
+        var s0 = rotr(w[t - 15], 7) ^ rotr(w[t - 15], 18) ^ (w[t - 15] >>> 3);
+        var s1 = rotr(w[t - 2], 17) ^ rotr(w[t - 2], 19) ^ (w[t - 2] >>> 10);
+        w[t] = (w[t - 16] + s0 + w[t - 7] + s1) | 0;
+      }
+      var a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+      for (t = 0; t < 64; t++) {
+        var S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        var ch = (e & f) ^ (~e & g);
+        var temp1 = (h + S1 + ch + K256[t] + w[t]) | 0;
+        var S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+        var maj = (a & b) ^ (a & c) ^ (b & c);
+        var temp2 = (S0 + maj) | 0;
+        h = g; g = f; f = e; e = (d + temp1) | 0;
+        d = c; c = b; b = a; a = (temp1 + temp2) | 0;
+      }
+      H[0] = (H[0] + a) | 0; H[1] = (H[1] + b) | 0; H[2] = (H[2] + c) | 0; H[3] = (H[3] + d) | 0;
+      H[4] = (H[4] + e) | 0; H[5] = (H[5] + f) | 0; H[6] = (H[6] + g) | 0; H[7] = (H[7] + h) | 0;
+    }
+    var out = new Array(32);
+    for (i = 0; i < 8; i++) {
+      out[i * 4] = (H[i] >>> 24) & 255;
+      out[i * 4 + 1] = (H[i] >>> 16) & 255;
+      out[i * 4 + 2] = (H[i] >>> 8) & 255;
+      out[i * 4 + 3] = H[i] & 255;
+    }
+    return out;
+  }
+
+  function sha256Hex(str) {
+    return bytesToHex(sha256Bytes(utf8Encode(str)));
+  }
+
+  // ---------- AES ----------
+  function arr(b) {
+    if (Array.isArray(b)) return b;
+    var out = new Array(b.length);
+    for (var i = 0; i < b.length; i++) out[i] = b[i];
+    return out;
+  }
+
+  function xtime(a) {
+    a <<= 1;
+    if (a & 0x100) a ^= 0x11b;
+    return a & 0xff;
+  }
+
+  function gmul(a, b) {
+    var res = 0;
+    a &= 0xff; b &= 0xff;
+    for (var i = 0; i < 8; i++) {
+      if (b & 1) res ^= a;
+      var hi = a & 0x80;
+      a = (a << 1) & 0xff;
+      if (hi) a ^= 0x1b;
+      b >>= 1;
+    }
+    return res & 0xff;
+  }
+
+  function rotl8(x, n) {
+    return ((x << n) | (x >>> (8 - n))) & 0xff;
+  }
+
+  var SBOX = (function () {
+    var sbox = new Array(256);
+    for (var i = 0; i < 256; i++) {
+      var inv = 0;
+      if (i !== 0) {
+        for (var j = 1; j < 256; j++) {
+          if (gmul(i, j) === 1) { inv = j; break; }
+        }
+      }
+      sbox[i] = inv ^ rotl8(inv, 1) ^ rotl8(inv, 2) ^ rotl8(inv, 3) ^ rotl8(inv, 4) ^ 0x63;
+    }
+    return sbox;
+  })();
+
+  var INV_SBOX = new Array(256);
+  for (var si = 0; si < 256; si++) INV_SBOX[SBOX[si]] = si;
+
+  function subWord(w) {
+    return ((SBOX[(w >>> 24) & 255] << 24) | (SBOX[(w >>> 16) & 255] << 16) |
+            (SBOX[(w >>> 8) & 255] << 8) | SBOX[w & 255]) >>> 0;
+  }
+
+  function expandKey(key) {
+    var nk = key.length / 4;
+    var nr = nk + 6;
+    var words = new Array(4 * (nr + 1));
+    var i;
+    for (i = 0; i < nk; i++) {
+      words[i] = ((key[4 * i] << 24) | (key[4 * i + 1] << 16) | (key[4 * i + 2] << 8) | key[4 * i + 3]) >>> 0;
+    }
+    var rcon = 1;
+    for (i = nk; i < words.length; i++) {
+      var t = words[i - 1];
+      if (i % nk === 0) {
+        t = (((t << 8) | (t >>> 24)) >>> 0);
+        t = subWord(t);
+        t = (t ^ ((rcon << 24) >>> 0)) >>> 0;
+        rcon = xtime(rcon);
+      } else if (nk > 6 && i % nk === 4) {
+        t = subWord(t);
+      }
+      words[i] = (words[i - nk] ^ t) >>> 0;
+    }
+    return { nr: nr, words: words };
+  }
+
+  function addRoundKey(words, s, round) {
+    for (var c = 0; c < 4; c++) {
+      var w = words[round * 4 + c];
+      s[4 * c] ^= (w >>> 24) & 255;
+      s[4 * c + 1] ^= (w >>> 16) & 255;
+      s[4 * c + 2] ^= (w >>> 8) & 255;
+      s[4 * c + 3] ^= w & 255;
+    }
+  }
+
+  function aesEncryptBlock(exp, block) {
+    var s = block.slice();
+    var nr = exp.nr;
+    addRoundKey(exp.words, s, 0);
+    for (var r = 1; r <= nr; r++) {
+      var i;
+      for (i = 0; i < 16; i++) s[i] = SBOX[s[i]];
+      var t = s.slice();
+      for (var c = 0; c < 4; c++)
+        for (i = 0; i < 4; i++)
+          s[4 * c + i] = t[4 * ((c + i) % 4) + i];
+      if (r < nr) {
+        for (c = 0; c < 4; c++) {
+          var a0 = s[4 * c], a1 = s[4 * c + 1], a2 = s[4 * c + 2], a3 = s[4 * c + 3];
+          s[4 * c] = gmul(a0, 2) ^ gmul(a1, 3) ^ a2 ^ a3;
+          s[4 * c + 1] = a0 ^ gmul(a1, 2) ^ gmul(a2, 3) ^ a3;
+          s[4 * c + 2] = a0 ^ a1 ^ gmul(a2, 2) ^ gmul(a3, 3);
+          s[4 * c + 3] = gmul(a0, 3) ^ a1 ^ a2 ^ gmul(a3, 2);
+        }
+      }
+      addRoundKey(exp.words, s, r);
+    }
+    return s;
+  }
+
+  function aesDecryptBlock(exp, block) {
+    var s = block.slice();
+    var nr = exp.nr;
+    addRoundKey(exp.words, s, nr);
+    for (var r = nr - 1; r >= 0; r--) {
+      var i;
+      var t = s.slice();
+      for (var c = 0; c < 4; c++)
+        for (i = 0; i < 4; i++)
+          s[4 * c + i] = t[4 * ((c - i + 4) % 4) + i];
+      for (i = 0; i < 16; i++) s[i] = INV_SBOX[s[i]];
+      addRoundKey(exp.words, s, r);
+      if (r > 0) {
+        for (c = 0; c < 4; c++) {
+          var a0 = s[4 * c], a1 = s[4 * c + 1], a2 = s[4 * c + 2], a3 = s[4 * c + 3];
+          s[4 * c] = gmul(a0, 14) ^ gmul(a1, 11) ^ gmul(a2, 13) ^ gmul(a3, 9);
+          s[4 * c + 1] = gmul(a0, 9) ^ gmul(a1, 14) ^ gmul(a2, 11) ^ gmul(a3, 13);
+          s[4 * c + 2] = gmul(a0, 13) ^ gmul(a1, 9) ^ gmul(a2, 14) ^ gmul(a3, 11);
+          s[4 * c + 3] = gmul(a0, 11) ^ gmul(a1, 13) ^ gmul(a2, 9) ^ gmul(a3, 14);
+        }
+      }
+    }
+    return s;
+  }
+
+  function aesCbcEncrypt(key, iv, data) {
+    key = arr(key); iv = arr(iv); data = arr(data);
+    var exp = expandKey(key);
+    var out = [];
+    var prev = iv.slice();
+    for (var off = 0; off < data.length; off += 16) {
+      var blk = data.slice(off, off + 16);
+      for (var i = 0; i < 16; i++) blk[i] ^= prev[i];
+      prev = aesEncryptBlock(exp, blk);
+      out = out.concat(prev);
+    }
+    return out;
+  }
+
+  function aesCbcDecrypt(key, iv, data) {
+    key = arr(key); iv = arr(iv); data = arr(data);
+    var exp = expandKey(key);
+    var out = [];
+    var prev = iv.slice();
+    for (var off = 0; off + 16 <= data.length; off += 16) {
+      var blk = data.slice(off, off + 16);
+      var dec = aesDecryptBlock(exp, blk);
+      for (var i = 0; i < 16; i++) dec[i] ^= prev[i];
+      prev = blk;
+      out = out.concat(dec);
+    }
+    return out;
+  }
+
+  function pks7Pad(bytes) {
+    bytes = arr(bytes);
+    var padLen = 16 - (bytes.length % 16);
+    var out = bytes.slice();
+    for (var i = 0; i < padLen; i++) out.push(padLen);
+    return out;
+  }
+
+  function pks7Unpad(bytes) {
+    bytes = arr(bytes);
+    if (bytes.length === 0) return bytes;
+    var padLen = bytes[bytes.length - 1];
+    if (padLen < 1 || padLen > 16 || padLen > bytes.length) return bytes;
+    for (var i = bytes.length - padLen; i < bytes.length; i++)
+      if (bytes[i] !== padLen) return bytes;
+    return bytes.slice(0, bytes.length - padLen);
+  }
+
+  return {
+    __SBOX: SBOX, __expandKey: expandKey, __aesEncryptBlock: aesEncryptBlock,
+    utf8Encode: utf8Encode,
+    utf8Decode: utf8Decode,
+    hexToBytes: hexToBytes,
+    bytesToHex: bytesToHex,
+    base64ToBytes: base64ToBytes,
+    sha256Bytes: sha256Bytes,
+    sha256Hex: sha256Hex,
+    aesCbcEncrypt: aesCbcEncrypt,
+    aesCbcDecrypt: aesCbcDecrypt,
+    pks7Pad: pks7Pad,
+    pks7Unpad: pks7Unpad
+  };
+})();
+
 var UA4 = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36";
-var KEY = import_crypto_js.default.enc.Hex.parse("6b69656d7469656e6d75613931316361");
-var IV = import_crypto_js.default.enc.Hex.parse("313233343536373839306f6975797472");
+var KEY = MiniCrypt.hexToBytes("6b69656d7469656e6d75613931316361");
+var IV = MiniCrypt.hexToBytes("313233343536373839306f6975797472");
 function encryptToken(data) {
-  const encrypted = import_crypto_js.default.AES.encrypt(JSON.stringify(data), KEY, {
-    iv: IV,
-    mode: import_crypto_js.default.mode.CBC,
-    padding: import_crypto_js.default.pad.Pkcs7
-  });
-  return encrypted.ciphertext.toString(import_crypto_js.default.enc.Hex);
+  const padded = MiniCrypt.pks7Pad(MiniCrypt.utf8Encode(JSON.stringify(data)));
+  return MiniCrypt.bytesToHex(MiniCrypt.aesCbcEncrypt(KEY, IV, padded));
 }
 function decryptResponse(hexData) {
-  const cipherParams = import_crypto_js.default.lib.CipherParams.create({
-    ciphertext: import_crypto_js.default.enc.Hex.parse(hexData)
-  });
-  const decrypted = import_crypto_js.default.AES.decrypt(cipherParams, KEY, {
-    iv: IV,
-    mode: import_crypto_js.default.mode.CBC,
-    padding: import_crypto_js.default.pad.Pkcs7
-  });
-  return JSON.parse(decrypted.toString(import_crypto_js.default.enc.Utf8));
+  const decrypted = MiniCrypt.aesCbcDecrypt(KEY, IV, MiniCrypt.hexToBytes(hexData));
+  return JSON.parse(MiniCrypt.utf8Decode(MiniCrypt.pks7Unpad(decrypted)));
 }
 function safeFetch(url, headers) {
   return __async(this, null, function* () {
@@ -432,15 +774,17 @@ function resolve3(embedUrl) {
 }
 var TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
 var UA5 = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
-var HEADERS = { "User-Agent": UA5, "Accept": "text/html,application/json" };
+var HEADERS = {};
 var BASE_URL = "https://detodopeliculas.nu";
 var RESOLVER_MAP = {
   "voe.sx": resolve,
+  "waaw.to": resolve,
   "ok.ru": resolve2,
   "gdtvid": resolve3
 };
 var SERVER_LABELS = {
   "voe.sx": "VOE",
+  "waaw.to": "Waaw",
   "ok.ru": "OkRu",
   "gdtvid": "GDTvid"
 };
@@ -528,12 +872,16 @@ function getEpisodeUrl(seriesUrl, season, episode) {
   return __async(this, null, function* () {
     try {
       const html = yield httpGet(`${seriesUrl}?ep_season=${season}`);
-      const blocks = html.split(/<article|<li|<div class=["']episodios/i);
-      for (const block of blocks) {
-        if (block.includes(`>${season} - ${episode}<`) || block.includes(`>${season}x${episode}<`)) {
-          const match = block.match(/href=["'](https:\/\/detodopeliculas\.nu\/episodio\/[^"']+)["']/i);
-          if (match)
-            return match[1];
+      const cardRe = /<a[^>]*class="[^"]*fv2-epcard[^"]*"[^>]*>/g;
+      let m;
+      while ((m = cardRe.exec(html))) {
+        const tag = m[0];
+        const sM = tag.match(/data-s="(\d+)"/);
+        const eM = tag.match(/data-e="(\d+)"/);
+        if (sM && eM && parseInt(sM[1]) === season && parseInt(eM[1]) === episode) {
+          const hrefM = tag.match(/href="([^"]+)"/);
+          if (hrefM)
+            return hrefM[1];
         }
       }
     } catch (e) {
@@ -619,6 +967,64 @@ function getEmbedsByLanguage(pageUrl) {
     return embedsByLang;
   });
 }
+function getEpisodeEmbeds(seriesUrl, season, episode) {
+  return __async(this, null, function* () {
+    const embedsByLang = { LAT: [], ESP: [], SUB: [] };
+    try {
+      const html = yield httpGet(seriesUrl);
+      const re = /<a[^>]*class="[^"]*fv2-epcard[^"]*"[^>]*>/g;
+      let m, tag = null;
+      while ((m = re.exec(html))) {
+        const s = m[0].match(/data-s="(\d+)"/);
+        const e = m[0].match(/data-e="(\d+)"/);
+        if (s && e && parseInt(s[1]) === season && parseInt(e[1]) === episode) {
+          tag = m[0];
+          break;
+        }
+      }
+      if (!tag)
+        return embedsByLang;
+      const epM = tag.match(/data-ep="(\d+)"/);
+      const srvM = tag.match(/data-servers="([^"]+)"/);
+      if (!epM || !srvM)
+        return embedsByLang;
+      const servers = JSON.parse(srvM[1].replace(/&quot;/g, '"'));
+      const LANGS = { lat: "LAT", cas: "ESP", sub: "SUB" };
+      const ajaxCalls = servers.filter((s) => LANGS[s.lang]).map((s) => ({ nume: s.nume, lang: LANGS[s.lang] }));
+      const results = yield Promise.allSettled(ajaxCalls.map(({ nume, lang }) => __async(this, null, function* () {
+        const form = new URLSearchParams();
+        form.append("action", "doo_player_ajax");
+        form.append("post", epM[1]);
+        form.append("nume", String(nume));
+        form.append("type", "tv");
+        const res = yield fetch(`${BASE_URL}/wp-admin/admin-ajax.php`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": seriesUrl
+          },
+          body: form.toString()
+        });
+        const data = JSON.parse(yield res.text());
+        const embedUrl = data && data.embed_url;
+        if (!embedUrl || !embedUrl.startsWith("http"))
+          return null;
+        if (embedUrl.includes("youtube.com") || embedUrl.includes("googletagmanager"))
+          return null;
+        return { embedUrl, lang };
+      })));
+      for (const r of results) {
+        if (r.status !== "fulfilled" || !r.value)
+          continue;
+        embedsByLang[r.value.lang].push(r.value.embedUrl);
+      }
+    } catch (e) {
+      console.log(`[DeDeTodo] Error episodios: ${e.message}`);
+    }
+    return embedsByLang;
+  });
+}
 function getStreams(tmdbId, mediaType, season, episode) {
   return __async(this, null, function* () {
     if (!tmdbId || !mediaType)
@@ -632,13 +1038,14 @@ function getStreams(tmdbId, mediaType, season, episode) {
       const mediaUrl = yield findMediaUrl(tmdbInfo, mediaType);
       if (!mediaUrl)
         return [];
-      let targetUrl = mediaUrl;
+      let embedsByLang;
       if (mediaType === "tv" && season && episode) {
-        targetUrl = yield getEpisodeUrl(mediaUrl, season, episode);
-        if (!targetUrl)
-          return [];
+        embedsByLang = yield getEpisodeEmbeds(mediaUrl, season, episode);
+      } else {
+        embedsByLang = yield getEmbedsByLanguage(mediaUrl);
       }
-      const embedsByLang = yield getEmbedsByLanguage(targetUrl);
+      if (!embedsByLang || (embedsByLang.LAT.length === 0 && embedsByLang.ESP.length === 0 && embedsByLang.SUB.length === 0))
+        return [];
       console.log("[DeTodoPeliculas] Embeds encontrados:", JSON.stringify({
         LAT: embedsByLang.LAT.length,
         ESP: embedsByLang.ESP.length,
